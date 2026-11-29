@@ -3,6 +3,7 @@ import multiprocessing
 import os
 import struct
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from math import ceil, log2
 from operator import attrgetter
@@ -30,9 +31,11 @@ from .compression import DecompressionSelection
 from .errors import LaspyException, LazError
 from .header import LasHeader
 from .point.record import PackedPointRecord, ScaleAwarePointRecord
-from .vlrs.known import BaseKnownVLR
+from .vlrs.known import BaseKnownVLR, LasZipVlr
+from .vlrs.vlrlist import VLRList
 
 DEFAULT_HTTP_WORKERS_NUM = multiprocessing.cpu_count() * 5
+EVLR_HEADER_SIZE = 60
 
 
 def requests_retry_session(
@@ -148,7 +151,17 @@ class CopcInfoVlr(BaseKnownVLR):
         return (1,)
 
     def record_data_bytes(self):
-        raise NotImplementedError("Writing COPC is not supported")
+        return struct.pack(
+            "<5d2Q2d11Q",
+            *self.center,
+            self.halfsize,
+            self.spacing,
+            self.hierarchy_root_offset,
+            self.hierarchy_root_size,
+            self.gps_min,
+            self.gps_max,
+            *([0] * 11),
+        )
 
     def parse_record_data(self, record_data_bytes: bytes):
         stream = io.BytesIO(record_data_bytes)
@@ -205,6 +218,9 @@ class VoxelKey:
         key = cls()
         key.level, key.x, key.y, key.z = cls.unpacker.unpack(data)
         return key
+
+    def to_bytes(self) -> bytes:
+        return self.unpacker.pack(self.level, self.x, self.y, self.z)
 
     def child(self, dir: int) -> "VoxelKey":
         key = VoxelKey()
@@ -278,6 +294,11 @@ class Entry:
 
         return entry
 
+    def to_bytes(self) -> bytes:
+        return self.key.to_bytes() + self.unpacker.pack(
+            self.offset, self.byte_size, self.point_count
+        )
+
     def __repr__(self) -> str:
         return f"Entry(key={self.key}, offset={self.offset}, byte_size={self.byte_size}, point_count={self.point_count})"
 
@@ -311,7 +332,7 @@ class CopcHierarchyVlr(BaseKnownVLR):
 
     def __init__(self) -> None:
         super().__init__()
-        self.data: bytes = b""
+        self.bytes: bytes = b""
         self.root_page = HierarchyPage()
 
     @staticmethod
@@ -323,7 +344,7 @@ class CopcHierarchyVlr(BaseKnownVLR):
         return (1000,)
 
     def record_data_bytes(self):
-        raise NotImplementedError("Writing COPC is not supported")
+        return self.bytes
 
     def parse_record_data(self, record_data_bytes: bytes):
         # We just save the bytes as to parse them we need some
@@ -891,3 +912,288 @@ class CopcReader:
     def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
         if self.close_fd:
             self.source.close()
+
+
+class CopcWriter:
+    """
+    Class allowing to write a `COPC`_ file from points held in memory.
+
+    Points are gathered as they are written, then sorted into the octree
+    and written when the writer is closed, so the whole point cloud must
+    fit in memory.
+
+    Every point is written: each octree node holds one point per cell
+    of a 128 x 128 x 128 grid over its cube, picked at random, and the
+    rest go down to its children, so that the first levels are an even
+    sample of the whole cloud. As untwine does, a node with fewer than
+    1500 points left holds them all, and a child that would have fewer
+    than 100 points is folded into its parent.
+
+    CopcWriter **requires** the ``lazrs`` backend, and a LAS 1.4 header
+    with a point format of 6, 7 or 8.
+
+    To create an instance of it you'll likely
+    want to use the :meth:`.CopcWriter.open` constructor
+
+
+    .. versionadded:: 2.8
+
+    .. _COPC: https://github.com/copcio/copcio.github.io
+    """
+
+    #: Cells along each side of a node's cube
+    GRID_SIZE = 128
+    #: A node with fewer points than this left holds them all
+    MIN_TOTAL_POINTS = 1500
+    #: A child with fewer points than this is folded into its parent
+    MIN_POINTS = 100
+    #: The deepest level a node may be at
+    MAX_LEVEL = 13
+
+    def __init__(
+        self,
+        dest: io.IOBase,
+        header: LasHeader,
+        closefd: bool = True,
+        encoding_errors: str = "strict",
+    ) -> None:
+        """
+        Creates a CopcWriter.
+
+        Parameters
+        ----------
+
+        dest: the stream where the file is written.
+              It must have the following file object methods:
+              write, read, seek, tell
+
+        header: the header of the file to be written
+
+        closefd: optional, default True
+            Whether the stream shall be closed when the writer is closed.
+
+        encoding_errors: str, default 'strict'
+            How encoding errors should be treated, see :class:`.LasWriter`
+        """
+        if lazrs is None:
+            raise LazError("COPC support requires the 'lazrs' backend")
+        if str(header.version) != "1.4" or header.point_format.id not in (6, 7, 8):
+            raise LaspyException(
+                "COPC requires a LAS 1.4 header with a point format of 6, 7 or 8, "
+                f"not version {header.version} with point format {header.point_format.id}"
+            )
+        self.dest = dest
+        self.header = deepcopy(header)
+        self.closefd = closefd
+        self.encoding_errors = encoding_errors
+        self.points: List[PackedPointRecord] = []
+
+    @classmethod
+    def open(
+        cls,
+        dest: Union[str, os.PathLike, io.IOBase],
+        header: LasHeader,
+        encoding_errors: str = "strict",
+    ) -> "CopcWriter":
+        """
+        Opens a COPC file for writing, at a path or in a file object
+        opened for reading and writing.
+
+        Example
+        -------
+
+        .. code-block:: Python
+
+            las = laspy.read("input.laz")
+            with laspy.CopcWriter.open("output.copc.laz", las.header) as writer:
+                writer.write_points(las.points)
+        """
+        if isinstance(dest, (str, os.PathLike)):
+            dest = open(dest, mode="w+b")
+            closefd = True
+        else:
+            closefd = False
+        return cls(
+            dest,
+            header,
+            closefd=closefd,
+            encoding_errors=encoding_errors,
+        )
+
+    def write_points(self, points: PackedPointRecord) -> None:
+        """
+        Gathers the points, which are written when the writer is closed.
+
+        They must have the header's point format, scales and offsets.
+        """
+        if points.point_format != self.header.point_format:
+            raise LaspyException("Incompatible point formats")
+        if isinstance(points, ScaleAwarePointRecord) and (
+            np.any(points.scales != self.header.scales)
+            or np.any(points.offsets != self.header.offsets)
+        ):
+            raise LaspyException("The points' scales and offsets are not the header's")
+        self.points.append(PackedPointRecord(points.array.copy(), points.point_format))
+
+    def close(self) -> None:
+        """
+        Sorts the points into the octree and writes the file.
+        """
+        try:
+            self._write()
+        finally:
+            if self.closefd:
+                self.dest.close()
+
+    def _write(self) -> None:
+        points = PackedPointRecord(
+            (
+                np.concatenate([p.array for p in self.points])
+                if self.points
+                else np.zeros(0, self.header.point_format.dtype())
+            ),
+            self.header.point_format,
+        )
+        header = self.header
+        header.update(points)
+        if len(points) == 0:
+            header.min_gps_time = header.max_gps_time = 0.0
+
+        xyz = np.stack(
+            [
+                points.X * header.scales[0] + header.offsets[0],
+                points.Y * header.scales[1] + header.offsets[1],
+                points.Z * header.scales[2] + header.offsets[2],
+            ],
+            axis=1,
+        )
+        info = CopcInfoVlr()
+        info.center = (header.mins + header.maxs) / 2
+        info.halfsize = float(np.max(header.maxs - header.mins)) / 2 or 1.0
+        info.spacing = 2 * info.halfsize / self.GRID_SIZE
+        info.gps_min, info.gps_max = header.min_gps_time, header.max_gps_time
+        nodes = self._build_octree(xyz, info.center - info.halfsize, 2 * info.halfsize)
+
+        laz_vlr = lazrs.LazVlr.new_for_compression(
+            header.point_format.id,
+            header.point_format.num_extra_bytes,
+            use_variable_size_chunks=True,
+        )
+        header.vlrs = [info] + [
+            vlr
+            for vlr in header.vlrs
+            if not isinstance(vlr, (CopcInfoVlr, CopcHierarchyVlr, LasZipVlr))
+        ]
+        header.vlrs.append(LasZipVlr(laz_vlr.record_data()))
+        header.are_points_compressed = True
+        header.write_to(self.dest, encoding_errors=self.encoding_errors)
+
+        compressor = lazrs.LasZipCompressor(self.dest, laz_vlr)
+        compressor.compress_chunks(
+            [np.frombuffer(points.array[indices], np.uint8) for _, indices in nodes]
+        )
+        compressor.done()
+        end = self.dest.tell()
+
+        # The chunks' sizes, as the compressor wrote them in the chunk table
+        self.dest.seek(header.offset_to_point_data)
+        self.dest.seek(int.from_bytes(self.dest.read(8), "little", signed=True))
+        chunk_table = lazrs.read_chunk_table_only(self.dest, laz_vlr)
+
+        page = io.BytesIO()
+        offset = header.offset_to_point_data + 8
+        for (key, _), (point_count, byte_size) in zip(nodes, chunk_table):
+            entry = Entry()
+            entry.key = key
+            entry.offset, entry.byte_size, entry.point_count = (
+                offset,
+                byte_size,
+                point_count,
+            )
+            page.write(entry.to_bytes())
+            offset += byte_size
+
+        hierarchy = CopcHierarchyVlr()
+        hierarchy.bytes = page.getvalue()
+        evlrs = VLRList([hierarchy])
+        if header.evlrs is not None:
+            evlrs.extend(
+                vlr for vlr in header.evlrs if not isinstance(vlr, CopcHierarchyVlr)
+            )
+        self.dest.seek(end)
+        header.start_of_first_evlr = end
+        header.number_of_evlrs = len(evlrs)
+        evlrs.write_to(
+            self.dest, as_extended=True, encoding_errors=self.encoding_errors
+        )
+
+        info.hierarchy_root_offset = end + EVLR_HEADER_SIZE
+        info.hierarchy_root_size = len(hierarchy.bytes)
+        self.dest.seek(0)
+        header.write_to(
+            self.dest, ensure_same_size=True, encoding_errors=self.encoding_errors
+        )
+
+    def _build_octree(
+        self, xyz: np.ndarray, origin: np.ndarray, side: float
+    ) -> List[Tuple[VoxelKey, np.ndarray]]:
+        """
+        Each node's key and the indices of its points, root first, level by level.
+        """
+        # in random order, so a node's sample is spread over its cube, not taken in the order points were written
+        remaining = np.random.default_rng(0).permutation(len(xyz))
+        nodes: List[Tuple[VoxelKey, np.ndarray]] = []
+        level = 0
+        while len(remaining) > 0:
+            cells = self.GRID_SIZE << level
+            position = (xyz[remaining] - origin) / side
+            cell = np.clip((position * cells).astype(np.int64), 0, cells - 1)
+            node_id = _node_ids(position, level)
+            _, node_of, node_counts = np.unique(
+                node_id, return_inverse=True, return_counts=True
+            )
+            if level == self.MAX_LEVEL:
+                keep = np.ones(len(remaining), dtype=bool)
+            else:
+                keep = node_counts[node_of] < self.MIN_TOTAL_POINTS
+                cell_id = (cell[:, 0] * cells + cell[:, 1]) * cells + cell[:, 2]
+                _, first_in_cell = np.unique(cell_id, return_index=True)
+                keep[first_in_cell] = True
+                # a child that would be too small stays in its parent
+                child_id = _node_ids(position, level + 1)
+                _, child_of, child_counts = np.unique(
+                    child_id[~keep], return_inverse=True, return_counts=True
+                )
+                keep[
+                    np.flatnonzero(~keep)[child_counts[child_of] < self.MIN_POINTS]
+                ] = True
+
+            kept_ids = node_id[keep]
+            order = np.argsort(kept_ids, kind="stable")
+            kept = remaining[keep][order]
+            ids, starts = np.unique(kept_ids[order], return_index=True)
+            nodes_per_side = 1 << level
+            for node_index, indices in zip(ids, np.split(kept, starts[1:])):
+                key = VoxelKey()
+                key.level = level
+                key.x = int(node_index // (nodes_per_side * nodes_per_side))
+                key.y = int(node_index // nodes_per_side % nodes_per_side)
+                key.z = int(node_index % nodes_per_side)
+                nodes.append((key, indices))
+
+            remaining = remaining[~keep]
+            level += 1
+        return nodes
+
+    def __enter__(self) -> "CopcWriter":
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        self.close()
+
+
+def _node_ids(position: np.ndarray, level: int) -> np.ndarray:
+    """The id of the node at the level holding each position, given in the root cube as 0 to 1."""
+    nodes_per_side = 1 << level
+    node = np.clip((position * nodes_per_side).astype(np.int64), 0, nodes_per_side - 1)
+    return (node[:, 0] * nodes_per_side + node[:, 1]) * nodes_per_side + node[:, 2]
