@@ -11,6 +11,16 @@ CopcReader
 
     .. automethod:: __init__
 
+CopcWriter
+----------
+
+.. autoclass:: laspy.copc.CopcWriter
+    :members:
+    :undoc-members:
+    :show-inheritance:
+
+    .. automethod:: __init__
+
 .. autoclass:: laspy.copc.Bounds
     :members:
     :undoc-members:
