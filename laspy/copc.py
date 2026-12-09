@@ -1145,46 +1145,61 @@ class CopcWriter:
         """
         Each node's key and the indices of its points, root first, level by level.
         """
-        # in random order, so a node's sample is spread over its cube, not taken in the order points were written
-        remaining = np.random.default_rng(0).permutation(len(xyz))
+        # every point's cell at the deepest level, its bits interleaved: sorted by that once,
+        # every node and every cell at every level is a run of consecutive points
+        bits = (self.GRID_SIZE << self.MAX_LEVEL).bit_length() - 1
+        grid_bits = self.GRID_SIZE.bit_length() - 1
+        deepest = np.clip(
+            ((xyz - origin) / side * (1 << bits)).astype(np.int64), 0, (1 << bits) - 1
+        ).astype(np.uint64)
+        # a node's sample is the first point of each cell in a random order of the points
+        rank = np.empty(len(xyz), dtype=np.int64)
+        rank[np.random.default_rng(0).permutation(len(xyz))] = np.arange(len(xyz))
+        place = _interleave(deepest)
+        order = np.lexsort((rank, place))
+        deepest, rank, place = deepest[order], rank[order], place[order]
+
+        remaining = np.arange(len(order))
         nodes: List[Tuple[VoxelKey, np.ndarray]] = []
         level = 0
         while len(remaining) > 0:
-            cells = self.GRID_SIZE << level
-            position = (xyz[remaining] - origin) / side
-            cell = np.clip((position * cells).astype(np.int64), 0, cells - 1)
-            node_id = _node_ids(position, level)
-            _, node_of, node_counts = np.unique(
-                node_id, return_inverse=True, return_counts=True
-            )
+            here = place[remaining]
+            node = here >> np.uint64(3 * (bits - level))
+            node_starts = _run_starts(node)
+            node_counts = np.diff(np.append(node_starts, len(remaining)))
             if level == self.MAX_LEVEL:
                 keep = np.ones(len(remaining), dtype=bool)
             else:
-                keep = node_counts[node_of] < self.MIN_TOTAL_POINTS
-                cell_id = (cell[:, 0] * cells + cell[:, 1]) * cells + cell[:, 2]
-                _, first_in_cell = np.unique(cell_id, return_index=True)
-                keep[first_in_cell] = True
-                # a child that would be too small stays in its parent
-                child_id = _node_ids(position, level + 1)
-                _, child_of, child_counts = np.unique(
-                    child_id[~keep], return_inverse=True, return_counts=True
+                keep = np.repeat(node_counts, node_counts) < self.MIN_TOTAL_POINTS
+                cell_starts = _run_starts(
+                    here >> np.uint64(3 * (bits - grid_bits - level))
                 )
-                keep[
-                    np.flatnonzero(~keep)[child_counts[child_of] < self.MIN_POINTS]
-                ] = True
+                first = np.minimum.reduceat(rank[remaining], cell_starts)
+                keep |= rank[remaining] == np.repeat(
+                    first, np.diff(np.append(cell_starts, len(remaining)))
+                )
+                # a child that would be too small stays in its parent
+                left = np.flatnonzero(~keep)
+                child = here[left] >> np.uint64(3 * (bits - level - 1))
+                child_counts = np.diff(np.append(_run_starts(child), len(left)))
+                small = np.repeat(child_counts, child_counts) < self.MIN_POINTS
+                keep[left[small]] = True
 
-            kept_ids = node_id[keep]
-            order = np.argsort(kept_ids, kind="stable")
-            kept = remaining[keep][order]
-            ids, starts = np.unique(kept_ids[order], return_index=True)
-            nodes_per_side = 1 << level
-            for node_index, indices in zip(ids, np.split(kept, starts[1:])):
+            kept = np.flatnonzero(keep)
+            starts = _run_starts(node[kept])
+            level_nodes = []
+            for first_at, indices in zip(
+                remaining[kept][starts], np.split(order[remaining[kept]], starts[1:])
+            ):
                 key = VoxelKey()
                 key.level = level
-                key.x = int(node_index // (nodes_per_side * nodes_per_side))
-                key.y = int(node_index // nodes_per_side % nodes_per_side)
-                key.z = int(node_index % nodes_per_side)
-                nodes.append((key, indices))
+                key.x, key.y, key.z = (
+                    int(v) >> (bits - level) for v in deepest[first_at]
+                )
+                level_nodes.append((key, indices))
+            nodes += sorted(
+                level_nodes, key=lambda node: (node[0].x, node[0].y, node[0].z)
+            )
 
             remaining = remaining[~keep]
             level += 1
@@ -1197,8 +1212,25 @@ class CopcWriter:
         self.close()
 
 
-def _node_ids(position: np.ndarray, level: int) -> np.ndarray:
-    """The id of the node at the level holding each position, given in the root cube as 0 to 1."""
-    nodes_per_side = 1 << level
-    node = np.clip((position * nodes_per_side).astype(np.int64), 0, nodes_per_side - 1)
-    return (node[:, 0] * nodes_per_side + node[:, 1]) * nodes_per_side + node[:, 2]
+def _run_starts(values: np.ndarray) -> np.ndarray:
+    """Where each run of equal values begins, in values sorted so equal ones are together."""
+    if len(values) == 0:
+        return np.zeros(0, dtype=np.int64)
+    return np.concatenate(([0], np.flatnonzero(values[1:] != values[:-1]) + 1))
+
+
+def _interleave(cells: np.ndarray) -> np.ndarray:
+    """Each cell's x, y and z bits interleaved, z lowest: its place on a Z-order curve."""
+    spread = []
+    for axis in range(3):
+        v = cells[:, axis] & np.uint64(0x1FFFFF)
+        for shift, mask in (
+            (32, 0x1F00000000FFFF),
+            (16, 0x1F0000FF0000FF),
+            (8, 0x100F00F00F00F00F),
+            (4, 0x10C30C30C30C30C3),
+            (2, 0x1249249249249249),
+        ):
+            v = (v | (v << np.uint64(shift))) & np.uint64(mask)
+        spread.append(v)
+    return (spread[0] << np.uint64(2)) | (spread[1] << np.uint64(1)) | spread[2]
