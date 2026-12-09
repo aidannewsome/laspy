@@ -41,6 +41,7 @@ Re-exported classes
  - :class:`.PackedPointRecord`
  - :class:`.ScaleAwarePointRecord`
  - :class:`.CopcReader`
+ - :class:`.CopcWriter`
 
 
 Submodules

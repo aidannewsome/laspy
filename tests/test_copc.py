@@ -137,12 +137,12 @@ def test_copc_over_http():
             marks=pytest.mark.skipif("not laspy.LazBackend.Laszip.is_available()"),
         ),
         pytest.param(
-            NotImplementedError,
+            laspy.LaspyException,
             laspy.LazBackend.Lazrs,
             marks=pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()"),
         ),
         pytest.param(
-            NotImplementedError,
+            laspy.LaspyException,
             laspy.LazBackend.LazrsParallel,
             marks=pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()"),
         ),
@@ -214,3 +214,71 @@ def test_copc_selective_decompression(backend):
         != fully_decompressed_points.point_source_id
     )
     assert np.any(partially_decompressed_points.Z != fully_decompressed_points.Z)
+
+
+def _write_copc(las) -> io.BytesIO:
+    output = io.BytesIO()
+    with laspy.CopcWriter(output, las.header, closefd=False) as writer:
+        writer.write_points(las.points)
+    output.seek(0)
+    return output
+
+
+def _sorted_points(points) -> np.ndarray:
+    return np.sort(
+        np.asarray(points.array).view(np.uint8).reshape(len(points), -1), axis=0
+    )
+
+
+@pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()")
+def test_writing_copc_reads_back_the_same_points(monkeypatch):
+    las = laspy.read(SIMPLE_COPC_FILE)
+    # small nodes, so the octree of this small file goes several levels deep
+    monkeypatch.setattr(laspy.CopcWriter, "GRID_SIZE", 4)
+    monkeypatch.setattr(laspy.CopcWriter, "MIN_TOTAL_POINTS", 10)
+    monkeypatch.setattr(laspy.CopcWriter, "MIN_POINTS", 2)
+    output = _write_copc(las)
+
+    with laspy.CopcReader(output, close_fd=False) as reader:
+        assert reader.header.point_format == las.header.point_format
+        assert reader.header.point_count == len(las)
+        assert reader.header.vlrs.get("WktCoordinateSystemVlr")
+        info = reader.copc_info
+        assert np.allclose(info.center, (las.header.mins + las.header.maxs) / 2)
+        assert info.halfsize == pytest.approx(
+            max(las.header.maxs - las.header.mins) / 2
+        )
+        assert info.spacing == pytest.approx(2 * info.halfsize / 4)
+        assert info.gps_min == pytest.approx(las.gps_time.min())
+        assert info.gps_max == pytest.approx(las.gps_time.max())
+        assert max(entry.key.level for entry in reader.root_page.entries.values()) > 1
+
+        points = reader.query()
+        assert np.array_equal(_sorted_points(points), _sorted_points(las.points))
+
+        # the root holds an even sample: at most one point per cell
+        assert 0 < len(reader.query(level=0)) <= 4**3
+
+    output.seek(0)
+    assert len(laspy.read(output)) == len(las)
+
+
+@pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()")
+def test_writing_copc_to_a_path(tmp_path):
+    las = laspy.read(SIMPLE_COPC_FILE)
+    path = tmp_path / "written.copc.laz"
+    with laspy.CopcWriter.open(path, las.header) as writer:
+        writer.write_points(las.points[:500])
+        writer.write_points(las.points[500:])
+
+    with laspy.CopcReader.open(path) as reader:
+        assert np.array_equal(
+            _sorted_points(reader.query()), _sorted_points(las.points)
+        )
+
+
+@pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()")
+def test_writing_copc_needs_point_format_6_7_or_8():
+    header = laspy.LasHeader(point_format=3, version="1.2")
+    with pytest.raises(laspy.LaspyException):
+        laspy.CopcWriter(io.BytesIO(), header)

@@ -94,7 +94,7 @@ CRS information to a file, or you can use :meth:`.LasHeader.parse_crs` to get
 Cloud Optimized Point Cloud (COPC)
 __________________________________
 
-`laspy` supports `COPC`_ files via its :class:`.CopcReader` class.
+`laspy` supports `COPC`_ files via its :class:`.CopcReader` and :class:`.CopcWriter` classes.
 This features **requires** the optional dependency ``lazrs`` to be installed.
 
 Optionaly, when python package `requests`_ is installed the :class:`.CopcReader`

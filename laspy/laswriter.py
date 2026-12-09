@@ -58,6 +58,11 @@ class LasWriter:
         self.closefd = closefd
         self.encoding_errors = encoding_errors
         self.header = deepcopy(header)
+        if self.header.vlrs.get("CopcInfoVlr"):
+            raise LaspyException(
+                "LasWriter cannot write COPC files, use CopcWriter, "
+                "or remove the COPC VLRs to write a plain LAS/LAZ"
+            )
         # The point writer will take care of creating and writing
         # the correct laszip vlr, however we have to make sure
         # no prior laszip vlr exists
