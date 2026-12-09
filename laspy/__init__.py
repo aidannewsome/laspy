@@ -1,4 +1,4 @@
-__version__ = "2.7.1.dev1+copc"
+__version__ = "2.7.1.dev2+copc"
 
 import logging
 
