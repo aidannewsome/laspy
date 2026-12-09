@@ -1073,6 +1073,11 @@ class CopcWriter:
         info.spacing = 2 * info.halfsize / self.GRID_SIZE
         info.gps_min, info.gps_max = header.min_gps_time, header.max_gps_time
         nodes = self._build_octree(xyz, info.center - info.halfsize, 2 * info.halfsize)
+        # each node's points in the order they were scanned, which LAZ compresses best
+        nodes = [
+            (key, indices[np.argsort(points.gps_time[indices], kind="stable")])
+            for key, indices in nodes
+        ]
 
         laz_vlr = lazrs.LazVlr.new_for_compression(
             header.point_format.id,
